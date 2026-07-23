@@ -1,0 +1,35 @@
+name: quad
+
+services:
+  # One container, one server: nginx + php-fpm + the scheduler, all under
+  # supervisor. Do not scale it — a second replica double-fires every clock-in,
+  # since the cache flags are per day, not per container.
+  app:
+    build:
+      context: .
+    image: quad-app
+    env_file: .env
+    environment:
+      # SQLite lives on its own volume, outside the code tree, so an image
+      # rebuild never touches the data and the volume never shadows
+      # database/migrations.
+      DB_CONNECTION: sqlite
+      DB_DATABASE: /data/database.sqlite
+      CACHE_STORE: database
+      TZ: Asia/Jakarta
+    volumes:
+      - data:/data
+      - storage:/var/www/html/storage
+    ports:
+      - "${APP_PORT:-8000}:80"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1/up"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+volumes:
+  data:
+  storage:

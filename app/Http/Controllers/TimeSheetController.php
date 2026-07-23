@@ -6,6 +6,7 @@ use App\Services\QuadrangService;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use RuntimeException;
 
 class TimeSheetController extends Controller
 {
@@ -16,34 +17,44 @@ class TimeSheetController extends Controller
      */
     public function create(Request $request): JsonResponse
     {
-        $task = $request->has('task') ? $request->input('task') : 'Developing & Fixing Cross Border Service';
+        $task = $request->has('task') ? $request->input('task') : 'Developing Cross Border Service Phase 2 dan Treasury MTM Report Phase 1';
 
-        $created = $this->service->createTimeSheet();
-        $response = $this->service->getCurrentTimeSheet();
-        preg_match_all(
-            '#href="/attendance/task/(\d+)"#',
-            $response->body(),
-            $matches
-        );
-
-        $ids = array_map('strval', $matches[1]);
-
-        if (! empty($ids)) {
-            $result = $this->service->createTask($ids[0], $task);
-
+        try {
+            $created = $this->service->createTimeSheet();
+        } catch (RuntimeException $e) {
             return response()->json([
-                'success' => true,
-                'message' => 'Task created successfully',
+                'success' => false,
+                'message' => $e->getMessage(),
+            ], 401);
+        }
+
+        $response = $this->service->getCurrentTimeSheet();
+        $timeSheetId = $this->service->findCurrentTimeSheetId($response->body());
+
+        if ($timeSheetId === null) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Timesheet for the current month was not found',
+                'error' => [
+                    'created_timesheet' => $created,
+                ],
+            ], 404);
+        }
+
+        $result = $this->service->createTask($timeSheetId, $task);
+
+        if ($result['failed'] > 0) {
+            return response()->json([
+                'success' => false,
+                'message' => "Created {$result['created']} of ".($result['created'] + $result['failed']).' tasks',
                 'data' => $result,
-            ], 201);
+            ], 207);
         }
 
         return response()->json([
-            'success' => false,
-            'message' => 'Timesheet ID not found',
-            'error' => [
-                'created_timesheet' => $created,
-            ],
-        ], 404);
+            'success' => true,
+            'message' => "Created {$result['created']} tasks, skipped {$result['skipped']} already filled and {$result['holidays']} holidays",
+            'data' => $result,
+        ], 201);
     }
 }
