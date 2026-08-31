@@ -4,9 +4,13 @@ namespace Tests\Feature;
 
 use App\Services\QuadrangService;
 use Carbon\Carbon;
+use Illuminate\Console\Scheduling\Event;
+use Illuminate\Console\Scheduling\Schedule;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Facade;
 use Illuminate\Support\Facades\Http;
+use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\TestCase;
 
 class ScheduledClockTest extends TestCase
@@ -77,6 +81,95 @@ class ScheduledClockTest extends TestCase
                 && $request['parse_mode'] === 'HTML'
                 && $request['chat_id'] === '123';
         });
+    }
+
+    public function test_it_fires_inside_the_drawn_minute_instead_of_the_next_one(): void
+    {
+        // The exact draw that was silently lost on 2026-08-31: a time in the
+        // closing minute of the window. Deferring it to 07:29 meant deferring
+        // it past the last run the scheduler makes.
+        Carbon::setTestNow(Carbon::parse('2026-08-31 07:28:00', 'Asia/Jakarta'));
+        Cache::forever('attendance:in:target:2026-08-31', '07:28:16');
+
+        $this->fake([
+            '*/employee/employee-profile/*' => Http::response($this->widget('Clock-In')),
+            '*/attendance/clock-in*' => Http::response($this->widget('Clock-Out')),
+        ]);
+
+        // No --sleep: the option only decides whether to wait out the seconds.
+        $this->artisan('attendance:clock in --window=07:00-07:29')->assertSuccessful();
+
+        Http::assertSent(fn ($request) => str_contains($request->url(), '/attendance/clock-in?lat='));
+    }
+
+    public function test_it_still_waits_through_the_minute_before_the_drawn_one(): void
+    {
+        Carbon::setTestNow(Carbon::parse('2026-08-31 07:27:59', 'Asia/Jakarta'));
+        Cache::forever('attendance:in:target:2026-08-31', '07:28:16');
+
+        $this->fake();
+
+        $this->artisan('attendance:clock in --window=07:00-07:29')
+            ->expectsOutputToContain('Waiting for 07:28:16 WIB')
+            ->assertSuccessful();
+
+        Http::assertNothingSent();
+    }
+
+    /**
+     * The scheduler has to keep firing through the closing minute of the window
+     * the command draws from, or a draw landing in it never gets a run at all.
+     *
+     * @return array<string, array{string, string}>
+     */
+    public static function windowEdges(): array
+    {
+        return [
+            'clock-in opens' => ['in', '07:00:00'],
+            'clock-in closes' => ['in', '07:29:00'],
+            'clock-out opens' => ['out', '16:35:00'],
+            'clock-out closes' => ['out', '17:30:00'],
+        ];
+    }
+
+    #[DataProvider('windowEdges')]
+    public function test_the_scheduler_covers_every_minute_of_the_draw_window(string $action, string $time): void
+    {
+        // UTC on purpose: the interval has to come from QUADRANG_TIMEZONE, not
+        // from whatever the application timezone happens to be.
+        $default = date_default_timezone_get();
+        date_default_timezone_set('UTC');
+
+        try {
+            Carbon::setTestNow(Carbon::parse("2026-08-31 $time", 'Asia/Jakarta'));
+
+            $event = $this->scheduledClock($action);
+
+            $this->assertTrue($event->isDue($this->app), "$action is not due at $time WIB.");
+            $this->assertTrue($event->filtersPass($this->app), "$action is filtered out at $time WIB.");
+        } finally {
+            date_default_timezone_set($default);
+        }
+    }
+
+    /**
+     * Load routes/console.php against a fresh Schedule, so the event is built
+     * at the frozen time — between() resolves its interval when it is called.
+     */
+    private function scheduledClock(string $action): Event
+    {
+        $this->app->instance(Schedule::class, new Schedule);
+        Facade::clearResolvedInstance(Schedule::class);
+
+        require base_path('routes/console.php');
+
+        foreach ($this->app->make(Schedule::class)->events() as $event) {
+            if (str_contains($event->command ?? '', "attendance:clock $action")) {
+                return $event;
+            }
+        }
+
+        $this->fail("No scheduled attendance:clock $action command.");
     }
 
     public function test_it_does_nothing_before_the_random_minute(): void

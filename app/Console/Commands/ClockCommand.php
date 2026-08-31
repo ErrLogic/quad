@@ -107,19 +107,23 @@ class ClockCommand extends Command
                 ->format('H:i:s'),
         );
 
-        if ($now->format('H:i:s') < $target) {
+        $drawn = $now->copy()->setTimeFromTimeString($target);
+
+        // Compared by minute, not by second. The scheduler only ever wakes at
+        // :00, so a draw of 07:28:16 has to fire in the 07:28 run and sleep the
+        // rest; comparing seconds would defer it to 07:29, which is the minute
+        // the scheduler's own window filter drops.
+        if ($now->lessThan($drawn->copy()->startOfMinute())) {
             $this->info("Waiting for $target WIB.");
 
             return false;
         }
 
         // The scheduler wakes on the minute, so without this the stamp always
-        // lands at :00 seconds. Sleeping the remainder puts it on the drawn
-        // second, as long as the draw is inside the minute now running.
-        $drawn = $now->copy()->setTimeFromTimeString($target);
-
-        if ($this->option('sleep') && $drawn->isSameMinute($now) && $drawn->greaterThan($now)) {
-            usleep((int) $now->diffInSeconds($drawn) * 1_000_000);
+        // lands at :00 seconds. Skipped once the drawn second has passed, which
+        // is what a retry after a failed run looks like.
+        if ($this->option('sleep') && $drawn->greaterThan($now)) {
+            usleep((int) round($now->diffInSeconds($drawn) * 1_000_000));
         }
 
         return true;
